@@ -13,7 +13,10 @@
         <el-tab-pane label="全部订单" name="all" />
         <el-tab-pane label="待支付" name="pending" />
         <el-tab-pane label="已支付" name="paid" />
-        <el-tab-pane label="已取消" name="cancelled" />
+        <el-tab-pane label="处理中" name="processing" />
+        <el-tab-pane label="退款中" name="refunding" />
+        <el-tab-pane label="已完成" name="done" />
+        <el-tab-pane label="已取消/已退款" name="cancelled" />
       </el-tabs>
 
       <div v-for="order in filteredOrders" :key="order.id" class="order-card">
@@ -25,6 +28,11 @@
           <el-tag :type="statusType(order.status)">{{ order.status }}</el-tag>
         </div>
 
+        <div v-if="getStatusHint(order)" class="order-hint">
+          <el-icon color="#0066FF" class="hint-icon"><InfoFilled /></el-icon>
+          <span>{{ getStatusHint(order) }}</span>
+        </div>
+
         <div class="order-body">
           <div class="order-icon">
             <el-icon size="28" color="#0066FF"><Tickets v-if="order.type === 'flight'" /><OfficeBuilding v-else /></el-icon>
@@ -32,7 +40,8 @@
           <div class="order-info">
             <div class="order-name">{{ order.itemName }}</div>
             <div class="order-detail">预订平台: {{ order.platform }}</div>
-            <div class="order-detail" v-if="order.passenger">乘机人: {{ order.passenger.name }}</div>
+            <div class="order-detail" v-if="order.passenger">{{ order.type === 'flight' ? '乘机人' : '入住人' }}: {{ order.passenger.name }}</div>
+            <div class="order-detail" v-if="order.ticketNo">票号: {{ order.ticketNo }}</div>
           </div>
           <div class="order-price">
             <span class="amount">¥{{ order.price }}</span>
@@ -42,7 +51,15 @@
         <div class="order-actions">
           <el-button v-if="order.status === '待支付'" type="primary" size="small" @click="pay(order.id)">立即支付</el-button>
           <el-button v-if="order.status === '待支付'" size="small" @click="cancel(order.id)">取消订单</el-button>
-          <el-button v-if="order.status === '已支付'" size="small" disabled>已完成</el-button>
+
+          <el-button v-if="order.type === 'flight' && order.status === '已支付'" type="success" size="small" @click="advance(order.id)">模拟出票</el-button>
+          <el-button v-if="order.type === 'hotel' && order.status === '已支付'" type="success" size="small" @click="advance(order.id)">模拟确认入住</el-button>
+
+          <el-button v-if="['已支付', '已出票', '已入住'].includes(order.status)" type="danger" size="small" @click="applyRefund(order.id)">申请退款</el-button>
+
+          <el-button v-if="order.status === '退款中'" type="warning" size="small" @click="confirmRefund(order.id)">模拟退款完成</el-button>
+
+          <el-button v-if="isTerminal(order)" size="small" disabled>已完成</el-button>
         </div>
       </div>
     </div>
@@ -51,24 +68,42 @@
 
 <script setup>
 import { ref, computed } from 'vue'
-import { useOrdersStore } from '../stores/orders'
+import { useOrdersStore, ORDER_STATUS, getStatusHint as getHint, isTerminalStatus } from '../stores/orders'
 
 const ordersStore = useOrdersStore()
 const activeTab = ref('all')
 
 const filteredOrders = computed(() => {
   if (activeTab.value === 'all') return ordersStore.orders
-  if (activeTab.value === 'pending') return ordersStore.orders.filter(o => o.status === '待支付')
-  if (activeTab.value === 'paid') return ordersStore.orders.filter(o => o.status === '已支付')
-  if (activeTab.value === 'cancelled') return ordersStore.orders.filter(o => o.status === '已取消')
+  if (activeTab.value === 'pending') return ordersStore.orders.filter(o => o.status === ORDER_STATUS.PENDING_PAY)
+  if (activeTab.value === 'paid') return ordersStore.orders.filter(o => o.status === ORDER_STATUS.PAID)
+  if (activeTab.value === 'processing') return ordersStore.orders.filter(o => o.status === ORDER_STATUS.TICKETED || o.status === ORDER_STATUS.CHECKED_IN)
+  if (activeTab.value === 'refunding') return ordersStore.orders.filter(o => o.status === ORDER_STATUS.REFUNDING)
+  if (activeTab.value === 'done') return ordersStore.orders.filter(o =>
+    (o.type === 'flight' && o.status === ORDER_STATUS.TICKETED) ||
+    (o.type === 'hotel' && o.status === ORDER_STATUS.CHECKED_IN)
+  )
+  if (activeTab.value === 'cancelled') return ordersStore.orders.filter(o =>
+    o.status === ORDER_STATUS.CANCELLED || o.status === ORDER_STATUS.REFUNDED
+  )
   return ordersStore.orders
 })
 
 function statusType(status) {
-  if (status === '待支付') return 'warning'
-  if (status === '已支付') return 'success'
-  if (status === '已取消') return 'info'
+  if (status === ORDER_STATUS.PENDING_PAY) return 'warning'
+  if (status === ORDER_STATUS.PAID) return 'primary'
+  if (status === ORDER_STATUS.TICKETED || status === ORDER_STATUS.CHECKED_IN) return 'success'
+  if (status === ORDER_STATUS.REFUNDING) return 'warning'
+  if (status === ORDER_STATUS.REFUNDED || status === ORDER_STATUS.CANCELLED) return 'info'
   return ''
+}
+
+function getStatusHint(order) {
+  return getHint(order.type, order.status)
+}
+
+function isTerminal(order) {
+  return isTerminalStatus(order.type, order.status)
 }
 
 function formatTime(t) {
@@ -78,13 +113,45 @@ function formatTime(t) {
 }
 
 function pay(id) {
-  ordersStore.payOrder(id)
-  ElMessage.success('支付成功')
+  if (ordersStore.payOrder(id)) {
+    ElMessage.success('支付成功')
+  }
 }
 
 function cancel(id) {
-  ordersStore.cancelOrder(id)
-  ElMessage.info('订单已取消')
+  ElMessageBox.confirm('确定要取消该订单吗？', '提示', {
+    confirmButtonText: '确定',
+    cancelButtonText: '再想想',
+    type: 'warning'
+  }).then(() => {
+    if (ordersStore.cancelOrder(id)) {
+      ElMessage.info('订单已取消')
+    }
+  }).catch(() => {})
+}
+
+function advance(id) {
+  if (ordersStore.advanceOrderStatus(id)) {
+    ElMessage.success('状态已更新')
+  }
+}
+
+function applyRefund(id) {
+  ElMessageBox.confirm('确定要申请退款吗？退款可能会产生一定手续费。', '提示', {
+    confirmButtonText: '确定申请',
+    cancelButtonText: '再想想',
+    type: 'warning'
+  }).then(() => {
+    if (ordersStore.applyRefund(id)) {
+      ElMessage.success('退款申请已提交')
+    }
+  }).catch(() => {})
+}
+
+function confirmRefund(id) {
+  if (ordersStore.confirmRefund(id)) {
+    ElMessage.success('退款已完成')
+  }
 }
 </script>
 
@@ -117,6 +184,18 @@ function cancel(id) {
       .order-id { font-size: 13px; color: #606266; font-weight: 600; }
       .order-time { font-size: 12px; color: #909399; }
     }
+  }
+  .order-hint {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #ecf5ff;
+    color: #0066FF;
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    margin-bottom: 14px;
+    .hint-icon { flex-shrink: 0; }
   }
   .order-body {
     display: flex;
